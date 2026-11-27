@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tracking test read the last element of an empty stub call list; it now
   checks that the list is empty. Contributed by
   [@amirthn6533](https://github.com/amirthn6533).
+- The unit tests now pass under AddressSanitizer. The client response test
+  for a mismatched response size wrote the header's `func_id` into a 5-byte
+  buffer, past its end; the buffer now holds a whole header.
 
 - A client now gets the status the server sent in its response.
   - `fp_disp_execute` used to set the status of every frame to

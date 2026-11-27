@@ -4411,9 +4411,9 @@ TEST_CASE("Test FP client requests", "[dispatch]")
         fp_disp_client_handle_resp(&test_dispatch_info, 1);
 
         // test with mismatched response data size
-        uint8_t data[5];
+        uint8_t data[sizeof(fp_msg_hdr_t)] = {};
         test_dispatch_info.p_data    = data;
-        test_dispatch_info.data_size = 5;
+        test_dispatch_info.data_size = sizeof(data);
 
         fp_msg_hdr_t *p_fp_test_hdr = reinterpret_cast<fp_msg_hdr_t *>(data);
 
