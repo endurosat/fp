@@ -204,11 +204,18 @@ static bool fp_disp_route_unmatched(fp_dispatch_info_t         *p_disp_ctx,
         return fp_disp_client_handle_resp_unmatched(p_disp_ctx);
     }
 
-    // Unsupported request: reply with an error (broadcasts are one-way, so only traced).
-    if (FP_FRAME_TYPE_BROADCAST != p_fp_attr->frame_type)
+    // A broadcast goes to every node and is one-way: a node without a handler for it ignores it. Not a
+    // warning, as a node would trace one for each broadcast of an interface it does not use.
+    if (FP_FRAME_TYPE_BROADCAST == p_fp_attr->frame_type)
     {
-        (void)fp_disp_send_status_resp(p_disp_ctx, FP_CMD_STATUS_FUNC_NOT_SUPPORTED);
+        FP_ARCH_TRACE_DEBUG("Broadcast without a handler ignored: iface_id=%u, func_id=%lu",
+                            ((const fp_msg_hdr_t *)p_disp_ctx->p_data)->iface_id,
+                            ((const fp_msg_hdr_t *)p_disp_ctx->p_data)->func_id);
+        return false;
     }
+
+    // Unsupported request: reply with an error.
+    (void)fp_disp_send_status_resp(p_disp_ctx, FP_CMD_STATUS_FUNC_NOT_SUPPORTED);
 
     FP_ARCH_TRACE_WARN("Unsupported function requested: iface_id=%u, func_id=%lu, frame_type=%u",
                        ((const fp_msg_hdr_t *)p_disp_ctx->p_data)->iface_id,

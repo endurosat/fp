@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A broadcast that the node has no handler for is traced at debug level, not as a
+  warning: a node traced a warning for each broadcast of an interface it does not
+  use. An unsupported request still gets the error reply and the warning.
+
 - A regular server function (one not configured for ARM-and-FIRE) no longer
   runs its handler for an ARM, FIRE or DISARM request frame.
   `fp_disp_server_handle_req` now answers such a frame with status
