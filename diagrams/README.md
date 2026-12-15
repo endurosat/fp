@@ -6,6 +6,7 @@ This directory contains PlantUML diagrams for the EnduroSat Function Protocol (F
 
 - `fp_regular_dispatch.puml` - Regular FP client/server dispatch flow
 - `fp_arm_and_fire.puml` - ARM-and-FIRE FP client/server scenario
+- `fp_close_lock_recovery.puml` - Session close retry when the session lock cannot be taken
 
 ## Generating SVG Diagrams
 

@@ -1,0 +1,39 @@
+@startuml
+' SPDX-FileCopyrightText: 2026 ENDUROSAT EAD
+' SPDX-License-Identifier: LicenseRef-EnduroSat-1.0
+!theme plain
+title FP Session Close Recovery When the Session Lock Cannot Be Taken
+
+[*] --> INACTIVE
+
+INACTIVE --> OPENED : open (session lock)
+OPENED --> ACTIVE : timer start (session lock)
+OPENED --> INACTIVE : close takes the lock\np_close, then release handler (no lock)
+ACTIVE --> INACTIVE : server: FIRE / DISARM / ARM timeout close\ntakes the lock
+ACTIVE --> DEFERRED : client: response, timeout or p_track\n(under the client-session lock)
+
+state "DEFERRED / CLOSE" as DEFERRED_CLOSE
+OPENED --> DEFERRED_CLOSE : close cannot take the lock\n(no lock: action, then state)
+ACTIVE --> DEFERRED_CLOSE : server only: close cannot take the lock\n(compare-exchange from ACTIVE)
+DEFERRED --> DEFERRED_CLOSE : tracker phase 2: application told,\nclose cannot take the lock
+DEFERRED --> INACTIVE : tracker phase 2: close takes the lock
+
+DEFERRED_CLOSE --> DEFERRED_CLOSE : next tracker pass: lock fails again
+DEFERRED_CLOSE --> INACTIVE : next tracker pass (phase 2, client and server pools)\nclose takes the lock: p_close once, then release handler
+
+note right of DEFERRED_CLOSE
+  - takes no matching frame: a late response or a repeated FIRE
+    finds no session
+  - is not reused: sessions are allocated only from INACTIVE
+  - nothing of the close has run yet: p_close and the release
+    handler run exactly once, on the retry that takes the lock
+  - the caller is not told and never blocks on the lock
+end note
+
+note left of ACTIVE
+  An ACTIVE client session is closed only
+  through DEFERRED, so a failed close
+  never sees one.
+end note
+
+@enduml

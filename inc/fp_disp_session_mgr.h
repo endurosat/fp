@@ -65,15 +65,17 @@ typedef enum
     FP_SESSION_STATE_INACTIVE = 0, /**< Session is not in use (available for allocation) */
     FP_SESSION_STATE_OPENED   = 1, /**< Session is allocated but timer not yet started */
     FP_SESSION_STATE_ACTIVE   = 2, /**< Session is active with timer running */
-    FP_SESSION_STATE_DEFERRED = 3, /**< Client session marked under the client-session lock, by the session tracker or,
-                                        once an asynchronous response has been handled, by the response path; the
-                                        tracker carries out its @ref fp_session_deferred_action_t after releasing
-                                        the lock */
+    FP_SESSION_STATE_DEFERRED = 3, /**< Session waiting for the session tracker, which carries out its
+                                        @ref fp_session_deferred_action_t after releasing the session lock. A client
+                                        session is marked under the client-session lock, by the tracker or, once an
+                                        asynchronous response has been handled, by the response path. Any session
+                                        whose close could not take its session lock is marked for a close retry
+                                        (@ref FP_SESSION_DEFERRED_CLOSE), with no lock held */
     FP_SESSION_STATE_MAX           /**< Range checking value */
 } fp_session_state_t;
 
-/** @brief What the session tracker does with a @ref FP_SESSION_STATE_DEFERRED client session once it has
- *  released the client-session lock
+/** @brief What the session tracker does with a @ref FP_SESSION_STATE_DEFERRED session once it has
+ *  released the session lock (a server session is only ever deferred with @ref FP_SESSION_DEFERRED_CLOSE)
  */
 typedef enum
 {
@@ -287,6 +289,12 @@ typedef struct
      *  @param[in] p_sess Pointer to the session data that is being closed
      *
      *  @note Runs under the session lock.
+     *
+     *  @note p_sess->p_comm_params is NULL when this close is the tracker's retry of a close that could
+     *  not take the session lock while the session was still opened (see
+     *  @ref fp_disp_session_mgr_close_session): their owner has had them back since that close returned.
+     *  Keep any per-session transport state that p_close must release reachable from the session, not
+     *  only from p_comm_params.
      */
     void (*p_close)(fp_disp_session_base_t *const p_sess);
 
@@ -417,6 +425,14 @@ FP_API fp_disp_session_base_t *fp_disp_session_mgr_find_session(fp_dispatch_sys_
  *  @param[in] p_sys_ctx pointer to a valid FP system context
  *  @param[in] p_session pointer to a session from the pool to be released
  *
+ *  If the session lock cannot be taken, nothing runs and the session is not reused yet: an opened session
+ *  (and an active server session) is marked @ref FP_SESSION_STATE_DEFERRED with
+ *  @ref FP_SESSION_DEFERRED_CLOSE, no longer takes a matching frame, and the next
+ *  @ref fp_disp_session_mgr_track_sessions pass retries the close. p_close and the release handler then
+ *  run once, on the retry that takes the lock. The caller is not told and must not retry the close itself.
+ *  For an opened session the caller owns its communication parameters again once this function returns,
+ *  so the session drops them: the retried p_close sees p_comm_params as NULL.
+ *
  *  @warning Do not call this function while holding the client-session lock: the release handler would
  *  then run under it.
  */
@@ -428,7 +444,8 @@ FP_API void fp_disp_session_mgr_close_session(fp_dispatch_sys_context_t *const p
  *  Client sessions are tracked in two phases. Under the client-session lock, the tracker calls p_track and
  *  checks the timeouts, and marks each session that needs action as @ref FP_SESSION_STATE_DEFERRED. After
  *  releasing the lock, it calls p_deliver, the response handler (for timeouts) and the close, so that no
- *  application callback runs under the lock.
+ *  application callback runs under the lock. After the locked phase of each pool, client or server, it also
+ *  retries every close that could not take the session lock earlier.
  *
  *  @param[in] p_sys_ctx pointer to a valid FP system context
  *

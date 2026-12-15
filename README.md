@@ -110,6 +110,7 @@ fp/
 │   ├── fp_message_format.puml      # Protocol message structure
 │   ├── fp_transport_integration.puml # Transport layer patterns
 │   ├── fp_session_class_hierarchy.puml # FP session class hierarchy
+│   ├── fp_close_lock_recovery.puml # Close retry when the session lock fails
 │   ├── generate_svg.sh             # Diagram generation script
 │   └── 📁 svg/                     # Generated SVG diagrams
 ├── LICENSE                    # EnduroSat Software License
@@ -556,6 +557,68 @@ typedef struct {
     uint16_t                     req_data_hash;  // Hash of ARM request data
 } fp_disp_server_session_t;
 ```
+
+### Close Recovery When the Session Lock Cannot Be Taken
+
+`fp_disp_session_mgr_close_session` needs the session lock of the session's pool
+(`fp_arch_lock_section`), and `fp_arch_lock_section` is allowed to fail. When it
+fails, nothing of the close runs: no `p_close`, no release handler, and the
+session is not returned to the pool. Without a retry, the session stayed in use
+for good and the pool lost a slot.
+
+**Options considered:**
+
+| Option | Outcome |
+|---|---|
+| Return a status from the close and let each caller retry | Rejected: every caller (sync wait, async timer start, send failure, ARM-and-FIRE, tracker) would need its own retry path, and most callers cannot wait. |
+| Block on the lock in the close path | Rejected: the close runs from the session tracker and from the transport threads, so blocking risks a deadlock, and the lock is allowed to fail. |
+| Mark the session for a close retry, without the lock, and let the session tracker finish the close | **Chosen.** It reuses the deferred-close mechanism of asynchronous requests. |
+
+**Design:**
+
+- When the close cannot take the lock, it marks the session
+  `FP_SESSION_STATE_DEFERRED` with `FP_SESSION_DEFERRED_CLOSE`, without any lock:
+  it writes the action first and then the atomic state, so the tracker reads the
+  action once it sees the state.
+  - An `FP_SESSION_STATE_OPENED` session is owned by the thread that opened it:
+    a synchronous request after its wait, an asynchronous request whose timer
+    start or send failed, an ARM whose timer start failed.
+  - An `FP_SESSION_STATE_ACTIVE` server session (closed after FIRE or DISARM, or
+    at the ARM timeout) is marked with a compare-exchange from `ACTIVE`. The
+    tracker never defers a server session, so if it closes the session
+    meanwhile, the exchange fails and the session is not marked.
+  - An active client session is only ever closed from `DEFERRED`, so it is never
+    marked here. A deferred session is already marked `CLOSE` before its close
+    runs, so a failed close leaves it for the next pass.
+- Every `fp_disp_session_mgr_track_sessions` pass now runs the second phase,
+  without any fp lock, for the server pool as well as the client pool. It retries
+  the close of each `DEFERRED` session until the close takes the lock.
+- While it waits, the session takes no frame: `fp_disp_session_mgr_find_session`
+  skips a session deferred for anything but delivery. A late response to a
+  synchronous request is no longer copied to the caller's buffer, and a repeated
+  FIRE no longer runs the handler a second time. The session is not reused,
+  because sessions are allocated only from `INACTIVE`.
+
+**What the callbacks see:** `p_close` runs exactly once, on the retry that takes
+the lock, from the tracker thread. The release handler of an accepted asynchronous
+request then runs once, without the lock, as for any close. A request refused
+before it was accepted (for example, a failed timer start) has no release handler
+armed, so only `p_close` runs. The caller of the close is not told and does not
+block.
+
+**Communication parameters of a deferred close:** the caller of a failed close
+gets nothing back that says the close was deferred. A synchronous request still
+returns its status, and a refused asynchronous request still returns its error,
+which gives the caller its `p_comm_params` back. So when the session was still
+`FP_SESSION_STATE_OPENED`, the failed close drops the session's `p_comm_params`
+before it marks the session, and the retried `p_close` sees `NULL` there: it
+never reads parameters that the application has freed or reused for another
+request. A transport whose `p_close` releases per-session state must keep that
+state reachable from the session, not only from `p_comm_params`. An active
+server session keeps its parameters, as it does for the ARM timeout close.
+
+See [diagrams/fp_close_lock_recovery.puml](diagrams/fp_close_lock_recovery.puml)
+for the state transitions.
 
 ### Session Configuration
 

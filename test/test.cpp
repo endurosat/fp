@@ -5536,6 +5536,128 @@ TEST_CASE("Test server lock failure scenarios in arm-and-fire request", "[dispat
         // Verify session was closed (lines 391-393 code path)
         REQUIRE(FP_SESSION_STATE_INACTIVE == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
     }
+
+    SECTION("Lock failure when starting the disarm timer and again when closing: the session is closed once by the tracker")
+    {
+        static int   lock_call_cnt      = 0;
+        static int   server_close_cnt   = 0;
+        static void *p_close_comm_params = nullptr;
+        lock_call_cnt                   = 0;
+        server_close_cnt                = 0;
+
+        fp_user_session_callbacks_t callbacks = {};
+        callbacks.p_close                     = +[](fp_disp_session_base_t *const p_sess) {
+            ++server_close_cnt;
+            p_close_comm_params = p_sess->p_comm_params;
+        };
+        fp_disp_session_mgr_register_callbacks(&test_sys_ctx, &callbacks);
+
+        // the transport's receive context, which it reuses once the dispatch has returned
+        int rx_comm_params                  = 0;
+        test_dispatch_info.p_comm_params    = &rx_comm_params;
+        p_close_comm_params                 = &rx_comm_params;
+
+        env::fp_arch_calc_hash.retval        = 0x1234;
+        env::fp_arch_is_timer_elapsed.retval = false;
+
+        // find (1st) and open (2nd) take the server-session lock; the timer start (3rd) and the close (4th) fail
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (3 != lock_call_cnt) && (4 != lock_call_cnt);
+            return true;
+        };
+
+        fp_disp_server_handle_req(&test_dispatch_info,
+                                  FP_DISP_SERVER_REQ_TYPE_ARM_AND_FIRE,
+                                  reinterpret_cast<fp_generic_request_handler_t>(&dummy_fidl_func_user_cbk),
+                                  sizeof(fp_msg_hdr_t));
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        REQUIRE(FP_CMD_STATUS_NO_MEM == reinterpret_cast<fp_msg_hdr_t *>(internal_test_env.p_sys_ctx_send_disp_ctx->p_data)->status);
+        REQUIRE(0 == server_close_cnt);
+        REQUIRE(FP_SESSION_STATE_DEFERRED == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
+        REQUIRE(FP_SESSION_DEFERRED_CLOSE == test_sys_ctx.server_session_pools[0].base.deferred_action);
+
+        // the tracker closes the session once, without the receive context the dispatch has handed back
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(1 == server_close_cnt);
+        CHECK(nullptr == p_close_comm_params);
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
+        CHECK(0U == test_sys_ctx.server_metrics.active_session_cnt);
+
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+        CHECK(1 == server_close_cnt);
+    }
+
+    SECTION("Lock failure when closing a fired session: the request cannot fire twice and the tracker closes the session once")
+    {
+        static int lock_call_cnt    = 0;
+        static int server_close_cnt = 0;
+        lock_call_cnt               = 0;
+        server_close_cnt            = 0;
+
+        fp_user_session_callbacks_t callbacks = {};
+        callbacks.p_close                     = +[](fp_disp_session_base_t *const) { ++server_close_cnt; };
+        fp_disp_session_mgr_register_callbacks(&test_sys_ctx, &callbacks);
+
+        env::fp_arch_calc_hash.retval        = 0x1234;
+        env::fp_arch_is_timer_elapsed.retval = false;
+        env::fp_arch_lock_section.retval     = true;
+
+        const auto send_frame = [&](const fp_frame_type_t frame_type) {
+            msg_hdr.iface_id = test_fidl_if.fidl_if_id;
+            msg_hdr.cmd_id   = 1;
+            msg_hdr.status   = FP_CMD_STATUS_NOERROR;
+            fp_proto_set_function_type(&msg_hdr, test_fidl_func_list[0].func_id, frame_type);
+
+            test_dispatch_info.p_data    = reinterpret_cast<uint8_t *>(&msg_hdr);
+            test_dispatch_info.data_size = sizeof(fp_msg_hdr_t);
+
+            internal_test_env.dummy_user_func_cbk_called = false;
+
+            fp_disp_server_handle_req(&test_dispatch_info,
+                                      FP_DISP_SERVER_REQ_TYPE_ARM_AND_FIRE,
+                                      reinterpret_cast<fp_generic_request_handler_t>(&dummy_fidl_func_user_cbk),
+                                      sizeof(fp_msg_hdr_t));
+        };
+
+        send_frame(FP_FRAME_TYPE_REQ_ARM);
+        REQUIRE(FP_SESSION_STATE_ACTIVE == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
+
+        // the FIRE finds the session (1st lock) and runs; its close (2nd lock) fails
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (2 != lock_call_cnt);
+            return true;
+        };
+
+        send_frame(FP_FRAME_TYPE_REQ_FIRE);
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        REQUIRE(internal_test_env.dummy_user_func_cbk_called);
+        REQUIRE(0 == server_close_cnt);
+        REQUIRE(FP_SESSION_STATE_DEFERRED == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
+
+        // a repeated FIRE before the tracking pass finds no armed session and does not run the handler again
+        send_frame(FP_FRAME_TYPE_REQ_FIRE);
+
+        CHECK_FALSE(internal_test_env.dummy_user_func_cbk_called);
+        CHECK(FP_CMD_STATUS_REQ_ATTR_ERR == reinterpret_cast<fp_msg_hdr_t *>(internal_test_env.p_sys_ctx_send_disp_ctx->p_data)->status);
+
+        // the tracker closes the session once, without waiting for the ARM timeout
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(1 == server_close_cnt);
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&test_sys_ctx.server_session_pools[0].base.state));
+
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+        CHECK(1 == server_close_cnt);
+    }
 }
 
 TEST_CASE("Test session manager edge cases", "[dispatch][session][coverage]")
@@ -6365,6 +6487,7 @@ struct log_t
     std::vector<void *>  release_comm_params;
     std::vector<int>     release_handler_ids; // 1: released_handler, 2: released_handler_b
     std::vector<int>     lock_depths;         // section-lock depth at each event (only with track_lock_depth())
+    std::vector<int>     close_conn_ids;      // what close_reading_params_cbk read through the comm params
     fp_cmd_status_t      resp_status = FP_CMD_STATUS_MAX;
     int                  deliver_cnt = 0;
 
@@ -6375,6 +6498,7 @@ struct log_t
         release_comm_params.clear();
         release_handler_ids.clear();
         lock_depths.clear();
+        close_conn_ids.clear();
         resp_status = FP_CMD_STATUS_MAX;
         deliver_cnt = 0;
     }
@@ -6416,6 +6540,25 @@ static void close_cbk(fp_disp_session_base_t *const p_sess)
 {
     log_event(event_t::close);
     log.close_comm_params.push_back(p_sess->p_comm_params);
+}
+
+// stands for a transport's per-request communication parameters, owned by the application
+struct transport_params_t
+{
+    int conn_id;
+};
+
+// a transport close callback that reads its parameters through the session (README, Transport Session
+// Callbacks): run on parameters the application has already freed, it is a use-after-free
+static void close_reading_params_cbk(fp_disp_session_base_t *const p_sess)
+{
+    log_event(event_t::close);
+    log.close_comm_params.push_back(p_sess->p_comm_params);
+
+    if (nullptr != p_sess->p_comm_params)
+    {
+        log.close_conn_ids.push_back(static_cast<const transport_params_t *>(p_sess->p_comm_params)->conn_id);
+    }
 }
 
 static void released_handler(void *p_comm_params)
@@ -6765,6 +6908,175 @@ TEST_CASE("Test async client request release handler", "[dispatch][client][relea
         env::fp_arch_lock_section.retval      = true;
 
         REQUIRE(release_test::log.events == std::vector<event_t>{ event_t::close });
+    }
+
+    SECTION("Lock failure when starting the timer and again when closing: the session is still closed and its slot reused")
+    {
+        static int lock_call_cnt = 0;
+        lock_call_cnt            = 0;
+
+        // the open takes the client-session lock (1st); the timer start (2nd) and the close of the
+        // refused request (3rd) both fail to take it
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (2 != lock_call_cnt) && (3 != lock_call_cnt);
+            return true;
+        };
+
+        REQUIRE(FP_CMD_STATUS_NO_MEM == send_async());
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        // the caller has its comm params back; by the end of the next tracking pass, even with the
+        // request timer elapsed, the transport has closed the request once (without the caller's comm
+        // params) and no handler ran
+        env::fp_arch_is_timer_elapsed.retval = true;
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(release_test::log.events == std::vector<event_t>{ event_t::close });
+        CHECK(release_test::log.close_comm_params == std::vector<void *>{ nullptr });
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&p_sess0->base.state));
+
+        // every slot of the pool takes a request again
+        for (uint16_t sess_idx = 0U; sess_idx < MAX_CLIENT_SESSIONS_COUNT; sess_idx++)
+        {
+            CAPTURE(sess_idx);
+            CHECK(FP_CMD_STATUS_NOERROR == send_async());
+        }
+    }
+
+    SECTION("Lock failure when closing a sync request: the session takes no late response and is closed once by the tracker")
+    {
+        static int lock_call_cnt = 0;
+        lock_call_cnt            = 0;
+
+        // the open takes the client-session lock (1st); every later lock (the close after the wait) fails
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (1 == lock_call_cnt);
+            return true;
+        };
+        env::fp_arch_wait_for_event.retval = false;
+
+        uint8_t resp_buf[sizeof(fp_msg_hdr_t)] = { 0 };
+
+        REQUIRE(FP_CMD_STATUS_TIMEOUT == fp_disp_client_send_req_bounded(&disp_ctx, test_if_id, test_func_id, FP_FRAME_TYPE_REQ,
+                                                                         reinterpret_cast<uint8_t *>(&req_hdr), sizeof(req_hdr),
+                                                                         resp_buf, sizeof(resp_buf), nullptr, test_timeout));
+
+        // nothing of the close ran: the session waits for the tracker to retry it
+        REQUIRE(release_test::log.events.empty());
+        REQUIRE(FP_SESSION_STATE_DEFERRED == atomic_load(&p_sess0->base.state));
+        REQUIRE(FP_SESSION_DEFERRED_CLOSE == p_sess0->base.deferred_action);
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        // a late response finds no session, so nothing writes to the caller's buffer any more
+        REQUIRE_FALSE(release_test::try_dispatch_resp(&p_sess0->base));
+
+        // a pass whose locks all fail leaves the close for the next pass
+        env::fp_arch_lock_section.retval = false;
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        REQUIRE(release_test::log.events.empty());
+        REQUIRE(FP_SESSION_STATE_DEFERRED == atomic_load(&p_sess0->base.state));
+
+        // the next pass closes the session: the transport close runs once, without the comm params the
+        // caller got back when it returned, and no release handler (sync)
+        env::fp_arch_lock_section.retval = true;
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(release_test::log.events == std::vector<event_t>{ event_t::close });
+        CHECK(release_test::log.close_comm_params == std::vector<void *>{ nullptr });
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&p_sess0->base.state));
+        CHECK(0U == test_sys_ctx.client_metrics.active_session_cnt);
+
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+        CHECK(1U == release_test::log.events.size());
+
+        // every slot of the pool takes a request again
+        for (uint16_t sess_idx = 0U; sess_idx < MAX_CLIENT_SESSIONS_COUNT; sess_idx++)
+        {
+            CAPTURE(sess_idx);
+            CHECK(FP_CMD_STATUS_NOERROR == send_async());
+        }
+    }
+
+    SECTION("Lock failure when starting the timer and again when closing: the deferred close does not use the comm params the caller got back")
+    {
+        static int lock_call_cnt = 0;
+        lock_call_cnt            = 0;
+
+        callbacks.p_close = &release_test::close_reading_params_cbk;
+        fp_disp_session_mgr_register_callbacks(&test_sys_ctx, &callbacks);
+
+        auto *p_params         = new release_test::transport_params_t{ 7 };
+        disp_ctx.p_comm_params = p_params;
+
+        // the open takes the client-session lock (1st); the timer start (2nd) and the close (3rd) fail
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (2 != lock_call_cnt) && (3 != lock_call_cnt);
+            return true;
+        };
+
+        REQUIRE(FP_CMD_STATUS_NO_MEM == send_async());
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        // NO_MEM gives the caller its comm params back: it frees them
+        delete p_params;
+        disp_ctx.p_comm_params = &app_ctx;
+
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(release_test::log.events == std::vector<event_t>{ event_t::close });
+        CHECK(release_test::log.close_comm_params == std::vector<void *>{ nullptr });
+        CHECK(release_test::log.close_conn_ids.empty());
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&p_sess0->base.state));
+    }
+
+    SECTION("Lock failure when closing a sync request: the deferred close does not use the comm params the caller got back")
+    {
+        static int lock_call_cnt = 0;
+        lock_call_cnt            = 0;
+
+        callbacks.p_close = &release_test::close_reading_params_cbk;
+        fp_disp_session_mgr_register_callbacks(&test_sys_ctx, &callbacks);
+
+        auto *p_params         = new release_test::transport_params_t{ 7 };
+        disp_ctx.p_comm_params = p_params;
+
+        // the open takes the client-session lock (1st); the close after the wait (2nd) fails
+        env::fp_arch_lock_section.p_user_stub = +[](void *const) -> _Bool {
+            ++lock_call_cnt;
+            env::fp_arch_lock_section.retval = (1 == lock_call_cnt);
+            return true;
+        };
+        env::fp_arch_wait_for_event.retval = false;
+
+        uint8_t resp_buf[sizeof(fp_msg_hdr_t)] = { 0 };
+
+        REQUIRE(FP_CMD_STATUS_TIMEOUT == fp_disp_client_send_req_bounded(&disp_ctx, test_if_id, test_func_id, FP_FRAME_TYPE_REQ,
+                                                                         reinterpret_cast<uint8_t *>(&req_hdr), sizeof(req_hdr),
+                                                                         resp_buf, sizeof(resp_buf), nullptr, test_timeout));
+
+        env::fp_arch_lock_section.p_user_stub = nullptr;
+        env::fp_arch_lock_section.retval      = true;
+
+        // the synchronous call has returned: the caller frees its comm params
+        delete p_params;
+        disp_ctx.p_comm_params = &app_ctx;
+
+        fp_disp_session_mgr_track_sessions(&test_sys_ctx);
+
+        CHECK(release_test::log.events == std::vector<event_t>{ event_t::close });
+        CHECK(release_test::log.close_comm_params == std::vector<void *>{ nullptr });
+        CHECK(release_test::log.close_conn_ids.empty());
+        CHECK(FP_SESSION_STATE_INACTIVE == atomic_load(&p_sess0->base.state));
     }
 
     SECTION("No free client session: the request returns an error and release never runs")

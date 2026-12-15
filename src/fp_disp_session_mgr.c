@@ -123,22 +123,41 @@ static void track_session(fp_dispatch_sys_context_t *const p_sys_ctx,
 static void defer_session(fp_disp_session_base_t *const     p_sess,
                           const fp_session_deferred_action_t action);
 
-/** @brief Carry out the deferred action of one client session (called without any fp lock held)
+/** @brief Mark a session whose close could not take its section lock, so that the session tracker
+ *         retries the close (called without the session's section lock)
+ *
+ *  Marks the session @ref FP_SESSION_STATE_DEFERRED with @ref FP_SESSION_DEFERRED_CLOSE when it is
+ *  @ref FP_SESSION_STATE_OPENED (owned by the thread that opened it), or when it is an
+ *  @ref FP_SESSION_STATE_ACTIVE server session (the tracker only ever closes those, so a concurrent close
+ *  either wins the state change or finds the session closed). Leaves alone a session already deferred
+ *  (its retry is already due), an inactive one, and an active client session (only the tracker closes
+ *  those, from @ref FP_SESSION_STATE_DEFERRED). An opened session also drops its p_comm_params: the
+ *  thread whose close failed owns them again once it returns, so the retried p_close gets NULL.
+ *
+ *  @param[in] p_sess pointer to the session whose close failed
+ *  @param[in] sess_type type of the session
+ */
+static void defer_failed_close(fp_disp_session_base_t *const p_sess,
+                               const fp_disp_session_type_t  sess_type);
+
+/** @brief Carry out the deferred action of one session (called without any fp lock held)
  *
  *  @param[in] p_sys_ctx pointer to a valid FP system context
- *  @param[in] p_sess pointer to a client session in state @ref FP_SESSION_STATE_DEFERRED
+ *  @param[in] p_sess pointer to a session in state @ref FP_SESSION_STATE_DEFERRED
  */
 static void run_deferred_session(fp_dispatch_sys_context_t *const p_sys_ctx,
                                  fp_disp_session_base_t *const    p_sess);
 
-/** @brief Carry out the deferred actions of all client sessions in state @ref FP_SESSION_STATE_DEFERRED
+/** @brief Carry out the deferred actions of all sessions of one pool in state @ref FP_SESSION_STATE_DEFERRED
  *         (phase 2 of the session tracking, called without any fp lock held)
  *
  *  @param[in] p_sys_ctx pointer to a valid FP system context
- *  @param[in] p_sess_data pointer to the client session pool data
+ *  @param[in] p_sess_data pointer to the session pool data
+ *  @param[in] sess_type type of the sessions in the pool
  */
 static void run_deferred_sessions(fp_dispatch_sys_context_t *const    p_sys_ctx,
-                                  const fp_disp_session_data_t *const p_sess_data);
+                                  const fp_disp_session_data_t *const p_sess_data,
+                                  const fp_disp_session_type_t        sess_type);
 
 /*
 ***************************************************************************************************
@@ -360,6 +379,9 @@ void fp_disp_session_mgr_close_session(fp_dispatch_sys_context_t *const p_sys_ct
         FP_ARCH_TRACE_ERROR("Lock acquire failed: type=session_mgr, handle=%p, context=session_close, session_id=%p",
                             p_section_lock, p_session);
 
+        // nothing has run yet: the session tracker retries the whole close (see defer_failed_close)
+        defer_failed_close(p_session, p_sess_attrib->sess_type);
+
         return;
     }
 
@@ -441,11 +463,9 @@ void fp_disp_session_mgr_track_sessions(fp_dispatch_sys_context_t *const p_sys_c
                                 p_section_lock, sess_type_id);
         }
 
-        // phase 2, without the lock: carry out the deferred actions
-        if (is_client)
-        {
-            run_deferred_sessions(p_sys_ctx, &sess_data);
-        }
+        // phase 2, without the lock: carry out the deferred actions (for a server session, only the
+        // retry of a close that could not take the lock)
+        run_deferred_sessions(p_sys_ctx, &sess_data, (fp_disp_session_type_t)sess_type_id);
     }
 }
 
@@ -621,17 +641,55 @@ static void defer_session(fp_disp_session_base_t *const     p_sess,
     atomic_store(&p_sess->state, FP_SESSION_STATE_DEFERRED);
 }
 
-static void run_deferred_sessions(fp_dispatch_sys_context_t *const    p_sys_ctx,
-                                  const fp_disp_session_data_t *const p_sess_data)
+static void defer_failed_close(fp_disp_session_base_t *const p_sess,
+                               const fp_disp_session_type_t  sess_type)
 {
-    // Only fp_disp_session_mgr_track_sessions clears the DEFERRED state. It is set under the client-session
-    // lock, by the tracker or by the async response path (ACTIVE only, action written before the state),
-    // and sessions are only allocated from INACTIVE, so reading the pool here is safe. A session left
-    // DEFERRED by an earlier pass (its close could not take the lock), or marked by a response after this
-    // pass's locked phase, is closed by this pass or the next.
+    fp_arch_assert(NULL != p_sess);
+
+    fp_session_state_t state = atomic_load(&p_sess->state);
+
+    if ((FP_SESSION_STATE_OPENED != state) &&
+        !((FP_SESSION_STATE_ACTIVE == state) && (FP_DISP_SESSION_TYPE_SERVER == sess_type)))
+    {
+        // DEFERRED: run_deferred_session set CLOSE before this close, so the next pass retries it;
+        // INACTIVE: nothing to close; an ACTIVE client session is only closed from DEFERRED
+        return;
+    }
+
+    // an opened session belongs to the thread whose close failed, and that thread treats its communication
+    // parameters as its own again once it returns (a refused request, a finished synchronous request), with
+    // no notice of this deferral: the retried close must not hand them to p_close
+    if (FP_SESSION_STATE_OPENED == state)
+    {
+        p_sess->p_comm_params = NULL;
+    }
+
+    // the action is set before the state: the tracker reads the action once it sees DEFERRED. A server
+    // session closed by the tracker meanwhile is no longer ACTIVE, so the exchange fails and the action,
+    // meaningful only in DEFERRED, is never read.
+    p_sess->deferred_action = (uint8_t)FP_SESSION_DEFERRED_CLOSE;
+
+    if (atomic_compare_exchange_strong(&p_sess->state, &state, FP_SESSION_STATE_DEFERRED))
+    {
+        FP_ARCH_TRACE_DEBUG("Session close deferred after lock failure: session_id=%p, request='%u:%lu:%u', type=%u",
+                            p_sess, p_sess->req_fp_hdr.iface_id, p_sess->req_fp_hdr.func_id, p_sess->req_fp_hdr.cmd_id, sess_type);
+    }
+}
+
+static void run_deferred_sessions(fp_dispatch_sys_context_t *const    p_sys_ctx,
+                                  const fp_disp_session_data_t *const p_sess_data,
+                                  const fp_disp_session_type_t        sess_type)
+{
+    // Only fp_disp_session_mgr_track_sessions clears the DEFERRED state, and sessions are only allocated
+    // from INACTIVE, so reading the pool here is safe. DEFERRED is set, action written before the state:
+    // - under the client-session lock, by the tracker or by the async response path (ACTIVE client only);
+    // - without the lock, by a close that could not take it (defer_failed_close: OPENED sessions, which
+    //   their opener owns, and ACTIVE server sessions, through a compare-exchange).
+    // A session left DEFERRED by an earlier pass (its close could not take the lock), or marked after
+    // this pass's locked phase, is closed by this pass or the next.
     for (uint16_t sess_idx = 0; sess_idx < p_sess_data->max_session_cnt; sess_idx++)
     {
-        fp_disp_session_base_t *const p_sess = fp_disp_session_mgr_get_base_ptr((uint8_t *)p_sess_data->p_session_pool, FP_DISP_SESSION_TYPE_CLIENT, sess_idx);
+        fp_disp_session_base_t *const p_sess = fp_disp_session_mgr_get_base_ptr((uint8_t *)p_sess_data->p_session_pool, sess_type, sess_idx);
 
         if (FP_SESSION_STATE_DEFERRED == atomic_load(&p_sess->state))
         {

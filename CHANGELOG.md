@@ -50,6 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A session whose close cannot take its session lock is no longer lost. The
+  close used to return without running `p_close` or the release handler, and the
+  session stayed in use for good: after a synchronous request, after an
+  asynchronous request whose timer start or send failed, and after an ARM-and-FIRE
+  close. The session is now marked for a close retry, takes no further frame (a
+  late response or a repeated FIRE finds no session), and the next
+  `fp_disp_session_mgr_track_sessions` pass that takes the lock closes it:
+  `p_close` once, then the release handler of an accepted asynchronous request,
+  without any fp lock held. The tracker now also runs this retry for server
+  sessions, so a fired session no longer waits for the ARM timeout. When the
+  session was still opened, the retried `p_close` gets `p_comm_params` as `NULL`,
+  because the caller has had its communication parameters back since the failed
+  close returned.
 - A broadcast that the node has no handler for is traced at debug level, not as a
   warning: a node traced a warning for each broadcast of an interface it does not
   use. An unsupported request still gets the error reply and the warning.
